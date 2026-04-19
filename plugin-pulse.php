@@ -39,6 +39,11 @@ final class Plugin_Pulse {
         add_action('wp_ajax_pp_get_sites',      [$this, 'ajax_get_sites']);
         add_action('wp_ajax_pp_refresh_site',   [$this, 'ajax_refresh_site']);
         add_action('wp_ajax_pp_network_toggle', [$this, 'ajax_network_toggle']);
+
+        // Internal loopback endpoint — runs activation in the target blog's own context
+        // so that PHP constants (table prefixes etc.) are defined correctly.
+        add_action('wp_ajax_pp_internal_activate',        [$this, 'ajax_internal_activate']);
+        add_action('wp_ajax_nopriv_pp_internal_activate', [$this, 'ajax_internal_activate']);
     }
 
     /* ─── Menu ─────────────────────────────────────────────────── */
@@ -89,7 +94,7 @@ final class Plugin_Pulse {
         wp_send_json_success(['sites' => $list]);
     }
 
-    /* ─── AJAX: refresh one site ───────────────────────────────── */
+    /* ─── AJAX: refresh one site (loopback to target blog) ────── */
 
     public function ajax_refresh_site(): void {
         $this->guard();
@@ -111,8 +116,89 @@ final class Plugin_Pulse {
             wp_send_json_error(['message' => 'Plugin không tồn tại']);
         }
 
+        // Get target blog info & admin-ajax URL
         switch_to_blog($blog_id);
         $blog_name = get_bloginfo('name') ?: ('#' . $blog_id);
+        $ajax_url  = admin_url('admin-ajax.php');
+        restore_current_blog();
+
+        // ── Loopback HTTP request to target blog ──
+        // This ensures WordPress boots in the target blog's own context,
+        // so PHP constants (table prefixes, plugin dir, etc.) are defined
+        // correctly for that blog — fixing migration issues in multisite.
+        $token = wp_generate_password(64, false, false);
+        $key   = 'pp_act_' . md5($blog_id . '|' . $plugin);
+        set_site_transient($key, $token, 120);
+
+        $response = wp_remote_post($ajax_url, [
+            'body' => [
+                'action'   => 'pp_internal_activate',
+                'plugin'   => $plugin,
+                'mode'     => $mode,
+                'blog_id'  => $blog_id,
+                'pp_token' => $token,
+            ],
+            'timeout'   => 60,
+            'sslverify' => false,
+            'blocking'  => true,
+        ]);
+
+        // Clean up transient on failure
+        if (is_wp_error($response)) {
+            delete_site_transient($key);
+            wp_send_json_error([
+                'blog_id'   => $blog_id,
+                'blog_name' => $blog_name,
+                'message'   => 'Loopback failed: ' . $response->get_error_message(),
+            ]);
+            return;
+        }
+
+        $code = wp_remote_retrieve_response_code($response);
+        $body = json_decode(wp_remote_retrieve_body($response), true);
+
+        if ($code === 200 && !empty($body['success'])) {
+            wp_send_json_success([
+                'blog_id'   => $blog_id,
+                'blog_name' => $blog_name,
+            ]);
+        } else {
+            wp_send_json_error([
+                'blog_id'   => $blog_id,
+                'blog_name' => $blog_name,
+                'message'   => $body['data']['message'] ?? ('HTTP ' . $code),
+            ]);
+        }
+    }
+
+    /* ─── AJAX: internal activation on target blog ─────────────── */
+
+    public function ajax_internal_activate(): void {
+        // Authenticate via one-time token (stored in network-wide transient)
+        $token   = sanitize_text_field($_POST['pp_token'] ?? '');
+        $blog_id = intval($_POST['blog_id'] ?? 0);
+        $plugin  = sanitize_text_field(wp_unslash($_POST['plugin'] ?? ''));
+        $mode    = sanitize_text_field(wp_unslash($_POST['mode']   ?? 'activate'));
+
+        if (!$blog_id || !$plugin || !$token) {
+            wp_send_json_error(['message' => 'Thiếu tham số']);
+        }
+
+        $key    = 'pp_act_' . md5($blog_id . '|' . $plugin);
+        $stored = get_site_transient($key);
+        if (!$stored || !hash_equals($stored, $token)) {
+            wp_send_json_error(['message' => 'Token không hợp lệ'], 403);
+        }
+        delete_site_transient($key);
+
+        if (!in_array($mode, ['activate', 'deactivate', 'both'], true)) {
+            wp_send_json_error(['message' => 'Mode không hợp lệ']);
+        }
+
+        $real = realpath(WP_PLUGIN_DIR . '/' . $plugin);
+        if (!$real || strpos($real, realpath(WP_PLUGIN_DIR)) !== 0) {
+            wp_send_json_error(['message' => 'Plugin không tồn tại']);
+        }
 
         ob_start();
         try {
@@ -126,21 +212,12 @@ final class Plugin_Pulse {
             }
         } catch (\Throwable $e) {
             ob_end_clean();
-            restore_current_blog();
-            wp_send_json_error([
-                'blog_id'   => $blog_id,
-                'blog_name' => $blog_name,
-                'message'   => $e->getMessage(),
-            ]);
+            wp_send_json_error(['message' => $e->getMessage()]);
             return;
         }
         ob_end_clean();
-        restore_current_blog();
 
-        wp_send_json_success([
-            'blog_id'   => $blog_id,
-            'blog_name' => $blog_name,
-        ]);
+        wp_send_json_success(['blog_id' => $blog_id]);
     }
 
     /* ─── AJAX: network activate / deactivate ──────────────────── */
