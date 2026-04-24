@@ -69,6 +69,67 @@ final class Plugin_Pulse {
         }
     }
 
+    /**
+     * Resolve preferred scheme for internal loopback requests.
+     * Handles reverse-proxy setups where HTTPS may come via forwarded header.
+     */
+    private function detect_request_scheme(): string {
+        $forwarded = strtolower((string) ($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? ''));
+        if ($forwarded === 'https') {
+            return 'https';
+        }
+
+        return is_ssl() ? 'https' : 'http';
+    }
+
+    /**
+     * Build a concise, human-readable HTTP error from loopback response.
+     */
+    private function build_loopback_error_message(int $code, $body, string $raw_body): string {
+        if (is_array($body) && isset($body['data']['message']) && $body['data']['message'] !== '') {
+            return (string) $body['data']['message'];
+        }
+
+        if ($code >= 300 && $code < 400) {
+            return 'Loopback bị chuyển hướng (' . $code . '). Có thể do HTTP/HTTPS chưa đồng bộ.';
+        }
+
+        if (!is_array($body)) {
+            $snippet = trim(wp_strip_all_tags($raw_body));
+            if ($snippet !== '') {
+                if (function_exists('mb_substr')) {
+                    $snippet = mb_substr($snippet, 0, 160);
+                } else {
+                    $snippet = substr($snippet, 0, 160);
+                }
+                return 'Phản hồi không phải JSON (HTTP ' . $code . '): ' . $snippet;
+            }
+
+            return 'Phản hồi không phải JSON (HTTP ' . $code . '). Kiểm tra redirect/WAF/HTTPS.';
+        }
+
+        return 'HTTP ' . $code;
+    }
+
+    /**
+     * Decode loopback JSON safely, stripping UTF-8 BOM and invisible prefix bytes.
+     */
+    private function decode_loopback_json(string $raw_body): ?array {
+        // Remove UTF-8 BOM if present.
+        if (strncmp($raw_body, "\xEF\xBB\xBF", 3) === 0) {
+            $raw_body = substr($raw_body, 3);
+        }
+
+        // Remove any remaining non-printable prefix chars before JSON payload.
+        $clean = preg_replace('/^[\x00-\x1F\x7F\x{FEFF}]+/u', '', $raw_body);
+        if (!is_string($clean)) {
+            $clean = $raw_body;
+        }
+
+        $decoded = json_decode($clean, true);
+        return is_array($decoded) ? $decoded : null;
+    }
+
     /* ─── AJAX: list site IDs ──────────────────────────────────── */
 
     public function ajax_get_sites(): void {
@@ -117,9 +178,11 @@ final class Plugin_Pulse {
         }
 
         // Get target blog info & admin-ajax URL
+        $preferred_scheme = $this->detect_request_scheme();
+
         switch_to_blog($blog_id);
         $blog_name = get_bloginfo('name') ?: ('#' . $blog_id);
-        $ajax_url  = admin_url('admin-ajax.php');
+        $ajax_url  = set_url_scheme(admin_url('admin-ajax.php'), $preferred_scheme);
         restore_current_blog();
 
         // ── Loopback HTTP request to target blog ──
@@ -130,7 +193,7 @@ final class Plugin_Pulse {
         $key   = 'pp_act_' . md5($blog_id . '|' . $plugin);
         set_site_transient($key, $token, 120);
 
-        $response = wp_remote_post($ajax_url, [
+        $request_args = [
             'body' => [
                 'action'   => 'pp_internal_activate',
                 'plugin'   => $plugin,
@@ -140,8 +203,32 @@ final class Plugin_Pulse {
             ],
             'timeout'   => 60,
             'sslverify' => false,
+            'redirection' => 0,
+            'headers'   => [
+                'Accept' => 'application/json',
+            ],
             'blocking'  => true,
-        ]);
+        ];
+
+        $response = wp_remote_post($ajax_url, $request_args);
+
+        // Retry with HTTPS when site settings still return HTTP URL after SSL migration.
+        if (!is_wp_error($response) && strpos($ajax_url, 'http://') === 0) {
+            $first_code = (int) wp_remote_retrieve_response_code($response);
+            $first_raw  = wp_remote_retrieve_body($response);
+            $first_json = $this->decode_loopback_json((string) $first_raw);
+            $should_retry_https = ($first_code >= 300 && $first_code < 400) || !is_array($first_json);
+
+            if ($should_retry_https) {
+                $https_url = set_url_scheme($ajax_url, 'https');
+                if ($https_url !== $ajax_url) {
+                    $retry = wp_remote_post($https_url, $request_args);
+                    if (!is_wp_error($retry)) {
+                        $response = $retry;
+                    }
+                }
+            }
+        }
 
         // Clean up transient on failure
         if (is_wp_error($response)) {
@@ -154,8 +241,9 @@ final class Plugin_Pulse {
             return;
         }
 
-        $code = wp_remote_retrieve_response_code($response);
-        $body = json_decode(wp_remote_retrieve_body($response), true);
+        $code = (int) wp_remote_retrieve_response_code($response);
+        $raw_body = wp_remote_retrieve_body($response);
+        $body = $this->decode_loopback_json((string) $raw_body);
 
         if ($code === 200 && !empty($body['success'])) {
             wp_send_json_success([
@@ -166,7 +254,7 @@ final class Plugin_Pulse {
             wp_send_json_error([
                 'blog_id'   => $blog_id,
                 'blog_name' => $blog_name,
-                'message'   => $body['data']['message'] ?? ('HTTP ' . $code),
+                'message'   => $this->build_loopback_error_message($code, $body, (string) $raw_body),
             ]);
         }
     }
