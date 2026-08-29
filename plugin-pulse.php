@@ -201,7 +201,9 @@ final class Plugin_Pulse {
                 'blog_id'  => $blog_id,
                 'pp_token' => $token,
             ],
-            'timeout'   => 60,
+            // Kích hoạt + chạy migration + dbDelta ~60 bảng có thể mất vài phút
+            // trên DB lớn. 60s là quá sát -> cURL error 28. Cho phép override.
+            'timeout'   => (int) apply_filters('pp_activate_loopback_timeout', 300, $plugin, $blog_id, $mode),
             'sslverify' => false,
             'redirection' => 0,
             'headers'   => [
